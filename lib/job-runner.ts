@@ -19,6 +19,7 @@ const schedulerWorkerId = randomUUID();
 const locksDir = path.join(process.cwd(), "data", "job-runner-locks");
 const SLOT_STALE_MS = 60_000;
 const RUNNER_WAKE_INTERVAL_MS = 2_000;
+const RUNNING_ITEM_STALE_MS = 15 * 60_000;
 let scheduling = false;
 let lastRunnerWakeAt = 0;
 
@@ -80,6 +81,15 @@ function isFreshHeartbeat(heartbeatAt?: string) {
   return Number.isFinite(age) && age >= 0 && age < SLOT_STALE_MS;
 }
 
+function isStaleRunningItem(item: JobItem) {
+  if (item.status !== "running" || !item.lastAttemptAt) {
+    return false;
+  }
+
+  const age = Date.now() - new Date(item.lastAttemptAt).getTime();
+  return Number.isFinite(age) && age > RUNNING_ITEM_STALE_MS;
+}
+
 function touchJobHeartbeat(jobId: string, slotId: number) {
   const heartbeatAt = nowIso();
   updateJob(jobId, {
@@ -101,11 +111,18 @@ function releaseJobSlot(jobId: string, slotId: number) {
     clearSlotLock(slotId);
   }
 
-  updateJob(jobId, {
-    runnerWorkerId: undefined,
-    runnerSlotId: undefined,
-    heartbeatAt: undefined,
-  });
+  const remainingLock = getFreshSlotLocksForJob(jobId)[0];
+  updateJob(jobId, remainingLock
+    ? {
+        runnerWorkerId: remainingLock.workerId,
+        runnerSlotId: remainingLock.slotId,
+        heartbeatAt: remainingLock.heartbeatAt,
+      }
+    : {
+        runnerWorkerId: undefined,
+        runnerSlotId: undefined,
+        heartbeatAt: undefined,
+      });
 }
 
 function slotLockBelongsToRunningJob(lock: SlotLock) {
@@ -114,7 +131,7 @@ function slotLockBelongsToRunningJob(lock: SlotLock) {
     return false;
   }
 
-  return job.runnerSlotId === lock.slotId && isFreshHeartbeat(job.heartbeatAt);
+  return job.status === "queued" || job.status === "running" || job.status === "partial" || job.status === "failed";
 }
 
 function cleanupStaleSlot(slotId: number) {
@@ -133,31 +150,9 @@ function cleanupStaleSlot(slotId: number) {
 function acquireSlot(jobId: string) {
   ensureLocksDir();
 
-  const hasFreshJobLock = () => {
-    for (let slotId = 1; slotId <= getJobRunnerMaxParallelJobs(); slotId += 1) {
-      cleanupStaleSlot(slotId);
-      const existingLock = parseSlotLock(slotId);
-      if (existingLock?.jobId === jobId && isFreshHeartbeat(existingLock.heartbeatAt)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  if (hasFreshJobLock()) {
-    return undefined;
-  }
-
   for (let slotId = 1; slotId <= getJobRunnerMaxParallelJobs(); slotId += 1) {
-    if (hasFreshJobLock()) {
-      return undefined;
-    }
-
     cleanupStaleSlot(slotId);
     const existingLock = parseSlotLock(slotId);
-    if (existingLock?.jobId === jobId && isFreshHeartbeat(existingLock.heartbeatAt)) {
-      return undefined;
-    }
     if (existingLock) {
       continue;
     }
@@ -178,6 +173,21 @@ function acquireSlot(jobId: string) {
   }
 
   return undefined;
+}
+
+function getFreshSlotLocksForJob(jobId: string) {
+  const locks: SlotLock[] = [];
+  ensureLocksDir();
+
+  for (let slotId = 1; slotId <= getJobRunnerMaxParallelJobs(); slotId += 1) {
+    cleanupStaleSlot(slotId);
+    const lock = parseSlotLock(slotId);
+    if (lock?.jobId === jobId && isFreshHeartbeat(lock.heartbeatAt)) {
+      locks.push(lock);
+    }
+  }
+
+  return locks;
 }
 
 function pathExtToKind(filename: string) {
@@ -594,11 +604,6 @@ async function runJobNow(jobId: string, slotId: number) {
       }
 
       const latestItems = getJobById(job.id)?.jobItems ?? [];
-      if (latestItems.some((item) => item.status === "running" && item.assetId !== asset.id)) {
-        refreshJobSummary(job.id);
-        return;
-      }
-
       const latestItem = latestItems.find((item) => item.assetId === asset.id);
       if (!latestItem || latestItem.status !== "pending" || latestItem.outputAssetId) {
         refreshJobSummary(job.id);
@@ -683,6 +688,21 @@ function getRunningJobIdsFromSlots() {
   return jobIds;
 }
 
+function getRunningJobSlotCounts() {
+  const counts = new Map<string, number>();
+  ensureLocksDir();
+
+  for (let slotId = 1; slotId <= getJobRunnerMaxParallelJobs(); slotId += 1) {
+    cleanupStaleSlot(slotId);
+    const lock = parseSlotLock(slotId);
+    if (lock && isFreshHeartbeat(lock.heartbeatAt)) {
+      counts.set(lock.jobId, (counts.get(lock.jobId) ?? 0) + 1);
+    }
+  }
+
+  return counts;
+}
+
 export function isJobScheduled(jobId: string) {
   return getRunningJobIdsFromSlots().has(jobId);
 }
@@ -735,6 +755,26 @@ export function recoverInterruptedJobs() {
   const recoveredJobIds: string[] = [];
 
   for (const job of jobs) {
+    const staleRunningItems = (job.jobItems ?? []).filter(isStaleRunningItem);
+    if (staleRunningItems.length > 0) {
+      updateJobItems(job.id, (items) =>
+        items.map((item) =>
+          isStaleRunningItem(item)
+            ? {
+                ...item,
+                status: job.autoRetryFailedItems === false ? "failed" : "pending",
+                error: item.error ?? "Interrupted before completion.",
+                finishedAt: job.autoRetryFailedItems === false ? (item.finishedAt ?? nowIso()) : undefined,
+              }
+            : item,
+        ),
+      );
+      refreshJobSummary(job.id, {
+        finishedAt: undefined,
+      });
+      recoveredJobIds.push(job.id);
+    }
+
     const hasInterruptedWork = (job.jobItems ?? []).some((item) => item.status === "running");
     if (!hasInterruptedWork) {
       continue;
@@ -771,10 +811,10 @@ export async function scheduleJobs() {
       }
     }
 
-    const assignedJobIds = getRunningJobIdsFromSlots();
+    const assignedJobSlotCounts = getRunningJobSlotCounts();
     while (true) {
       const jobs = listJobs();
-      const candidate = jobs.find((job) => {
+      const candidates = jobs.filter((job) => {
         if (job.pausedAt || job.status === "paused") {
           return false;
         }
@@ -785,12 +825,11 @@ export async function scheduleJobs() {
           return false;
         }
 
-        if (assignedJobIds.has(job.id)) {
-          return false;
-        }
-
         return job.status === "queued" || job.status === "running" || job.status === "partial" || job.status === "failed";
       });
+      const candidate = candidates.sort(
+        (a, b) => (assignedJobSlotCounts.get(a.id) ?? 0) - (assignedJobSlotCounts.get(b.id) ?? 0),
+      )[0];
 
       if (!candidate) {
         return;
@@ -800,7 +839,7 @@ export async function scheduleJobs() {
       if (!slotId) {
         return;
       }
-      assignedJobIds.add(candidate.id);
+      assignedJobSlotCounts.set(candidate.id, (assignedJobSlotCounts.get(candidate.id) ?? 0) + 1);
 
       updateJob(candidate.id, {
         status: "running",

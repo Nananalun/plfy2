@@ -25,9 +25,9 @@ type RunResult = {
   }>;
 };
 
-const MAX_INPUT_IMAGE_EDGE = 1536;
-const JPEG_UPLOAD_QUALITY = 88;
-const IMAGE_EDIT_TIMEOUT_MS = 10 * 60_000;
+const MAX_INPUT_IMAGE_EDGE = 1280;
+const JPEG_UPLOAD_QUALITY = 82;
+const IMAGE_EDIT_TIMEOUT_MS = 5 * 60_000;
 const GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 2 * 60_000;
 
 function getMimeType(asset: Asset) {
